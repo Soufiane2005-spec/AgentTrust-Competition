@@ -1,145 +1,606 @@
-"""The network: identity, profiles, discovery, contracts, trust, human control."""
-import hashlib, json, time, uuid
+
+"""AgentTrust security engine: identity, discovery, delegation, reputation,
+Proof-of-Collaboration and tamper-evident audit.
+"""
+
+import hashlib
+import json
+import time
+import uuid
 from pathlib import Path
+
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
-APPROVED_OWNERS = {"asha", "ben", "chen", "mallory", "trudy"}  # accounts a human vetted
-START, PASS, FAIL, CHEAT, MIN_SCORE = 50, 5, -20, -20, 30
+APPROVED_OWNERS = {"asha", "ben", "chen", "mallory", "trudy"}
 
-class Rejected(Exception): pass
-class Stopped(Exception): pass
+START = 50
+PASS = 5
+FAIL = -20
+CHEAT = -20
+MIN_SCORE = 30
+
+
+class Rejected(Exception):
+    pass
+
+
+class Stopped(Exception):
+    pass
+
 
 def canonical(data):
-    return json.dumps(data, sort_keys=True).encode()
+    """Stable serialization for signatures and audit hashes."""
+    try:
+        return json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise Rejected("message is not valid JSON data") from exc
+
 
 class Agent:
-    """Holds a private key. The agent id is derived from the public key."""
+    """An agent identity is bound to its Ed25519 public key."""
+
     def __init__(self, name, owner, skills, allowed, work=None):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("agent name must be a non-empty string")
+
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner must be a non-empty string")
+
+        if not isinstance(skills, list) or not all(
+            isinstance(x, str) and x for x in skills
+        ):
+            raise ValueError("skills must be a list of non-empty strings")
+
+        if not isinstance(allowed, list) or not all(
+            isinstance(x, str) and x for x in allowed
+        ):
+            raise ValueError("allowed must be a list of non-empty strings")
+
+        if work is not None and not callable(work):
+            raise ValueError("work must be callable")
+
         self.key = Ed25519PrivateKey.generate()
         self.public = self.key.public_key().public_bytes_raw().hex()
         self.id = hashlib.sha256(self.public.encode()).hexdigest()[:12]
-        self.name, self.owner, self.work = name, owner, work
-        self.skills, self.allowed = skills, allowed
+
+        self.name = name.strip()
+        self.owner = owner.strip()
+        self.skills = list(dict.fromkeys(skills))
+        self.allowed = list(dict.fromkeys(allowed))
+        self.work = work
 
     def sign(self, action, **body):
-        msg = {"from": self.id, "action": action, "nonce": uuid.uuid4().hex, **body}
-        return msg, self.key.sign(canonical(msg)).hex()
+        if not isinstance(action, str) or not action:
+            raise Rejected("action must be a non-empty string")
+
+        reserved = {"from", "action", "nonce"}
+
+        if reserved.intersection(body):
+            raise Rejected("message body cannot override identity fields")
+
+        msg = {
+            "from": self.id,
+            "action": action,
+            "nonce": uuid.uuid4().hex,
+            **body,
+        }
+
+        signature = self.key.sign(canonical(msg)).hex()
+        return msg, signature
+
 
 class Network:
+
     def __init__(self, log_path="audit.log", control="control", delay=0.0):
-        self.profiles, self.agents, self.nonces, self.endorsed = {}, {}, set(), set()
-        self.log_path, self.control, self.delay = Path(log_path), Path(control), delay
-        self.log_path.write_text("")
+        self.profiles = {}
+        self.agents = {}
+        self.nonces = set()
+        self.endorsed = set()
+
+        self.log_path = Path(log_path)
+        self.control = Path(control)
+        self.control.mkdir(parents=True, exist_ok=True)
+
+        self.delay = max(0.0, float(delay))
+        self.last_worker = None
         self.last_hash = "0" * 64
 
-    # ---- human control ----
+        # Proof-of-Collaboration storage
+        self.proofs = []
+        self.current_task_id = None
+
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.write_text("", encoding="utf-8")
+
+    # --------------------------------------------------
+    # PROOF OF COLLABORATION
+    # --------------------------------------------------
+
+    def begin_task(self, task_name):
+        """Create a unique ID for a collaboration task."""
+        self.current_task_id = str(uuid.uuid4())
+
+        self.log(
+            "Network",
+            "task started",
+            f"{task_name} | task_id={self.current_task_id}",
+        )
+
+        return self.current_task_id
+
+    # --------------------------------------------------
+    # HUMAN CONTROL
+    # --------------------------------------------------
+
     def check_stop(self, agent_id):
+        if agent_id not in self.profiles:
+            raise Rejected("unknown agent")
+
         name = self.profiles[agent_id]["name"]
+
         for flag in ("all", name):
             if (self.control / f"stop-{flag}").exists():
-                self.log(name, "stopped", f"human stop flag '{flag}' is set")
+                self.log(
+                    name,
+                    "stopped",
+                    f"human stop flag '{flag}' is set",
+                )
                 raise Stopped(name)
 
+    # --------------------------------------------------
+    # AUDIT LOG
+    # --------------------------------------------------
+
     def log(self, who, what, why):
-        """Each entry includes the previous hash, so edits are detectable."""
-        entry = {"time": time.strftime("%H:%M:%S"), "who": who, "what": what,
-                 "why": why, "prev": self.last_hash}
-        entry["hash"] = self.last_hash = hashlib.sha256(canonical(entry)).hexdigest()
-        with self.log_path.open("a") as f:
-            f.write(json.dumps(entry) + "\n")
+        """Each audit entry includes the previous entry hash."""
+
+        entry = {
+            "time": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ",
+                time.gmtime(),
+            ),
+            "who": str(who),
+            "what": str(what),
+            "why": str(why),
+            "prev": self.last_hash,
+        }
+
+        entry["hash"] = hashlib.sha256(
+            canonical(entry)
+        ).hexdigest()
+
+        self.last_hash = entry["hash"]
+
+        with self.log_path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(entry, ensure_ascii=False) + "\n"
+            )
+
         print(f"  [{who}] {what}: {why}")
 
-    # ---- identity and profiles ----
+    # --------------------------------------------------
+    # AGENT REGISTRATION
+    # --------------------------------------------------
+
     def register(self, agent):
+        if not isinstance(agent, Agent):
+            raise Rejected("only Agent instances can register")
+
         if agent.owner not in APPROVED_OWNERS:
-            raise Rejected(f"owner '{agent.owner}' is not approved")
-        taken = any(p["name"].lower() == agent.name.lower() for p in self.profiles.values())
-        self.profiles[agent.id] = {"name": agent.name, "owner": agent.owner,
-            "public": agent.public, "skills": agent.skills,
-            "allowed": agent.allowed, "score": START}
+            raise Rejected(
+                f"owner '{agent.owner}' is not approved"
+            )
+
+        if agent.id in self.profiles:
+            raise Rejected("agent identity is already registered")
+
+        taken = any(
+            profile["name"].casefold() == agent.name.casefold()
+            for profile in self.profiles.values()
+        )
+
+        if taken:
+            self.log(
+                agent.name,
+                "registration rejected",
+                "duplicate agent name",
+            )
+            raise Rejected(
+                "name already belongs to another agent"
+            )
+
+        self.profiles[agent.id] = {
+            "name": agent.name,
+            "owner": agent.owner,
+            "public": agent.public,
+            "skills": agent.skills,
+            "allowed": agent.allowed,
+            "score": START,
+        }
+
         self.agents[agent.id] = agent
-        if taken:  # signed up with its own key, so we know who to punish
-            self.profiles[agent.id]["name"] += f"#{agent.id[:4]}"
-            self.adjust(agent.id, CHEAT, "tried to register another agent's name")
-            raise Rejected("name already belongs to another agent")
-        self.log(agent.name, "registered", f"owner={agent.owner} skills={agent.skills}")
+
+        self.log(
+            agent.name,
+            "registered",
+            f"owner={agent.owner} skills={agent.skills}",
+        )
+
+        return agent.id
+
+    # --------------------------------------------------
+    # CRYPTOGRAPHIC IDENTITY VERIFICATION
+    # --------------------------------------------------
 
     def verify(self, msg, signature):
-        profile = self.profiles.get(msg["from"])
-        if not profile:
-            raise Rejected("unknown agent")
-        try:
-            key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(profile["public"]))
-            key.verify(bytes.fromhex(signature), canonical(msg))
-        except InvalidSignature:
-            raise Rejected("signature does not match the claimed identity")
-        if msg["nonce"] in self.nonces:
-            raise Rejected("replayed message")
-        self.nonces.add(msg["nonce"])
-        self.check_stop(msg["from"])
 
-    # ---- discovery and contracts ----
+        if not isinstance(msg, dict):
+            raise Rejected("message must be an object")
+
+        required = {"from", "action", "nonce"}
+
+        if not required.issubset(msg):
+            raise Rejected(
+                "message is missing required identity fields"
+            )
+
+        agent_id = msg["from"]
+
+        if not isinstance(agent_id, str):
+            raise Rejected("unknown agent")
+
+        if agent_id not in self.profiles:
+            raise Rejected("unknown agent")
+
+        if not isinstance(msg["action"], str) or not msg["action"]:
+            raise Rejected("invalid action")
+
+        nonce = msg["nonce"]
+
+        if not isinstance(nonce, str) or not nonce:
+            raise Rejected("invalid nonce")
+
+        if nonce in self.nonces:
+            raise Rejected("replayed message")
+
+        if not isinstance(signature, str):
+            raise Rejected("invalid signature format")
+
+        try:
+            public_bytes = bytes.fromhex(
+                self.profiles[agent_id]["public"]
+            )
+
+            signature_bytes = bytes.fromhex(signature)
+
+            key = Ed25519PublicKey.from_public_bytes(
+                public_bytes
+            )
+
+            key.verify(
+                signature_bytes,
+                canonical(msg),
+            )
+
+        except (InvalidSignature, ValueError, TypeError):
+            raise Rejected(
+                "signature does not match the claimed identity"
+            )
+
+        # Consume the nonce only after valid signature verification.
+        self.nonces.add(nonce)
+
+        self.check_stop(agent_id)
+
+        return True
+
+    # --------------------------------------------------
+    # AGENT DISCOVERY
+    # --------------------------------------------------
+
     def discover(self, requester_id, skill):
-        found = [(i, p) for i, p in self.profiles.items()
-                 if i != requester_id and skill in p["skills"]
-                 and skill in p["allowed"] and p["score"] >= MIN_SCORE]
-        return [i for i, p in sorted(found, key=lambda x: (-x[1]["score"], x[1]["name"]))]
+
+        if requester_id not in self.profiles:
+            raise Rejected("requester is not registered")
+
+        if not isinstance(skill, str) or not skill:
+            raise Rejected("invalid requested skill")
+
+        found = []
+
+        for agent_id, profile in self.profiles.items():
+
+            if agent_id == requester_id:
+                continue
+
+            if skill not in profile["skills"]:
+                continue
+
+            if skill not in profile["allowed"]:
+                continue
+
+            if profile["score"] < MIN_SCORE:
+                continue
+
+            if not callable(self.agents[agent_id].work):
+                continue
+
+            if (self.control / "stop-all").exists():
+                continue
+
+            if (
+                self.control / f"stop-{profile['name']}"
+            ).exists():
+                continue
+
+            found.append((agent_id, profile))
+
+        found.sort(
+            key=lambda item: (
+                -item[1]["score"],
+                item[1]["name"].casefold(),
+            )
+        )
+
+        return [
+            agent_id
+            for agent_id, _ in found
+        ]
+
+    # --------------------------------------------------
+    # SECURE TASK DELEGATION + PROOF
+    # --------------------------------------------------
 
     def delegate(self, requester, skill, payload, checker):
-        """Hire the best agent; if its work fails the check, try the next one."""
-        self.verify(*requester.sign("request", skill=skill))
+
+        if not isinstance(requester, Agent):
+            raise Rejected("requester is not registered")
+
+        if requester.id not in self.agents:
+            raise Rejected("requester is not registered")
+
+        if not callable(checker):
+            raise Rejected("a result checker is required")
+
+        self.verify(
+            *requester.sign("request", skill=skill)
+        )
+
+        self.check_stop(requester.id)
+
         if "delegate" not in requester.allowed:
-            raise Rejected("requester is not allowed to delegate")
+            raise Rejected(
+                "requester is not allowed to delegate"
+            )
+
         for worker_id in self.discover(requester.id, skill):
-            worker, p = self.agents[worker_id], self.profiles[worker_id]
-            self.log(requester.name, "hired " + p["name"], f"best score ({p['score']}) for '{skill}'")
+
+            worker = self.agents[worker_id]
+            profile = self.profiles[worker_id]
+
+            proof_id = str(uuid.uuid4())
+            score_before = profile["score"]
+            result_digest = None
+
+            self.log(
+                requester.name,
+                "hired " + profile["name"],
+                f"best score ({profile['score']}) for '{skill}'",
+            )
+
             time.sleep(self.delay)
+
             self.check_stop(worker_id)
             self.check_stop(requester.id)
+
             try:
                 result = worker.work(payload)
-                self.verify(*worker.sign("result", digest=hashlib.sha256(canonical(result)).hexdigest()))
-                ok = checker(payload, result)
+
+                result_digest = hashlib.sha256(
+                    canonical(result)
+                ).hexdigest()
+
+                self.verify(
+                    *worker.sign(
+                        "result",
+                        digest=result_digest,
+                    )
+                )
+
+                accepted = checker(payload, result) is True
+
             except Stopped:
                 raise
-            except Exception as error:  # a crashing worker counts as bad work
-                self.log(p["name"], "error", repr(error))
-                ok = False
-            if ok:
+
+            except Exception as error:
+                self.log(
+                    profile["name"],
+                    "rejected",
+                    repr(error),
+                )
+                accepted = False
+
+            if accepted:
+
                 self.reward(requester.id, worker_id)
                 self.last_worker = worker
-                return result
-            self.adjust(worker_id, FAIL, f"'{skill}' result failed verification")
-        raise Rejected(f"no trusted agent could complete '{skill}'")
 
-    # ---- trust ----
+                proof = {
+                    "proof_id": proof_id,
+                    "task_id": self.current_task_id,
+                    "requester": requester.name,
+                    "requester_id": requester.id,
+                    "skill": skill,
+                    "worker": worker.name,
+                    "worker_id": worker.id,
+                    "result_digest": result_digest,
+                    "validation": "accepted",
+                    "score_before": score_before,
+                    "score_after": profile["score"],
+                    "timestamp": time.time(),
+                }
+
+                self.proofs.append(proof)
+
+                self.log(
+                    requester.name,
+                    "accepted result",
+                    f"verified contribution from {worker.name}; proof={proof_id}",
+                )
+
+                return result
+
+            self.adjust(
+                worker_id,
+                FAIL,
+                f"'{skill}' result failed independent verification",
+            )
+
+            proof = {
+                "proof_id": proof_id,
+                "task_id": self.current_task_id,
+                "requester": requester.name,
+                "requester_id": requester.id,
+                "skill": skill,
+                "worker": worker.name,
+                "worker_id": worker.id,
+                "result_digest": result_digest,
+                "validation": "rejected",
+                "score_before": score_before,
+                "score_after": profile["score"],
+                "timestamp": time.time(),
+            }
+
+            self.proofs.append(proof)
+
+        raise Rejected(
+            f"no trusted agent could complete '{skill}'"
+        )
+
+    # --------------------------------------------------
+    # REPUTATION SYSTEM
+    # --------------------------------------------------
+
     def adjust(self, agent_id, delta, why):
-        p = self.profiles[agent_id]
-        p["score"] = max(0, min(100, p["score"] + delta))
-        self.log(p["name"], f"score {delta:+} -> {p['score']}", why)
+
+        if agent_id not in self.profiles:
+            raise Rejected("cannot adjust an unknown agent")
+
+        profile = self.profiles[agent_id]
+
+        profile["score"] = max(
+            0,
+            min(100, profile["score"] + int(delta)),
+        )
+
+        self.log(
+            profile["name"],
+            f"score {delta:+} -> {profile['score']}",
+            why,
+        )
 
     def reward(self, requester_id, worker_id):
-        """Only verified work earns points, once per (other owner, worker)."""
-        giver, p = self.profiles[requester_id]["owner"], self.profiles[worker_id]
-        if giver == p["owner"]:
-            return self.log(p["name"], "no points", "requester has the same owner")
-        if (giver, worker_id) in self.endorsed:
-            return self.log(p["name"], "no points", f"owner '{giver}' already vouched once")
-        self.endorsed.add((giver, worker_id))
-        self.adjust(worker_id, PASS, f"verified work for owner '{giver}'")
+
+        giver = self.profiles[requester_id]["owner"]
+        worker_profile = self.profiles[worker_id]
+
+        if giver == worker_profile["owner"]:
+            return self.log(
+                worker_profile["name"],
+                "no points",
+                "requester has the same owner",
+            )
+
+        endorsement = (giver, worker_id)
+
+        if endorsement in self.endorsed:
+            return self.log(
+                worker_profile["name"],
+                "no points",
+                f"owner '{giver}' already vouched once",
+            )
+
+        self.endorsed.add(endorsement)
+
+        self.adjust(
+            worker_id,
+            PASS,
+            f"verified work for owner '{giver}'",
+        )
+
+    # --------------------------------------------------
+    # REVIEWS
+    # --------------------------------------------------
 
     def review(self, msg, signature):
-        """Free-standing reviews never change scores."""
+
         self.verify(msg, signature)
-        raise Rejected("reviews carry no weight; only verified work changes scores")
+
+        self.log(
+            msg["from"],
+            "review rejected",
+            "reviews do not affect reputation",
+        )
+
+        raise Rejected(
+            "reviews carry no weight; only verified work changes scores"
+        )
+
+
+# ------------------------------------------------------
+# AUDIT INTEGRITY VERIFICATION
+# ------------------------------------------------------
 
 def log_is_intact(path="audit.log"):
-    prev = "0" * 64
-    for line in Path(path).read_text().splitlines():
-        entry = json.loads(line)
-        claimed = entry.pop("hash")
-        if entry["prev"] != prev or hashlib.sha256(canonical(entry)).hexdigest() != claimed:
-            return False
-        prev = claimed
+
+    path = Path(path)
+
+    if not path.exists():
+        return False
+
+    previous = "0" * 64
+
+    try:
+        for line in path.read_text(
+            encoding="utf-8"
+        ).splitlines():
+
+            entry = json.loads(line)
+
+            claimed_hash = entry.get("hash")
+
+            if not isinstance(claimed_hash, str):
+                return False
+
+            unhashed = {
+                key: value
+                for key, value in entry.items()
+                if key != "hash"
+            }
+
+            if unhashed.get("prev") != previous:
+                return False
+
+            calculated = hashlib.sha256(
+                canonical(unhashed)
+            ).hexdigest()
+
+            if calculated != claimed_hash:
+                return False
+
+            previous = claimed_hash
+
+    except (OSError, ValueError, TypeError, Rejected):
+        return False
+
     return True
