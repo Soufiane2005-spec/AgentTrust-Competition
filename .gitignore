@@ -1,5 +1,27 @@
+# Python
 __pycache__/
-*.log
-control/
+*.py[cod]
+.pytest_cache/
 venv/
+
+# Local configuration and secrets
 .env
+.env.*
+!.env.example
+
+# Runtime data
+*.log
+*.db
+*.sqlite
+*.sqlite3
+control/
+
+# Temporary and backup files
+*.backup
+*_backup.py
+*_before_sqlite.*
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/

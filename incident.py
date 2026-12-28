@@ -1,4 +1,7 @@
-"""Scenario: suspicious logins. Three agents, plus one bad one. All data is made up."""
+
+"""Scenario: suspicious logins. Three agents, plus one bad one.
+All data is simulated for the AgentTrust demonstration.
+"""
 from net import Agent
 
 LOGS = [
@@ -7,45 +10,87 @@ LOGS = [
     {"id": "EV3", "user": "sam", "event": "failed_login", "ip": "198.51.100.7", "count": 1},
 ]
 
+
 def detect(logs):
-    return [e for e in logs if e["event"] == "failed_login" and e["count"] >= 10]
+    return [
+        event for event in logs
+        if event["event"] == "failed_login" and event["count"] >= 10
+    ]
 
-def investigate(p):
+
+def investigate(payload):
     hits = []
-    for bad in detect(p["logs"]):
-        hits += [e["id"] for e in p["logs"]
-                 if (e["ip"], e["user"]) == (bad["ip"], bad["user"])]
-    return {"verdict": "likely_compromise" if len(hits) > 1 else "no_compromise", "evidence": hits}
 
-def validate(p):
-    """Guardian re-derives the finding from the ORIGINAL logs."""
-    return {"supported": p["finding"] == investigate(p)}
+    for suspicious in detect(payload["logs"]):
+        hits += [
+            event["id"]
+            for event in payload["logs"]
+            if (event["ip"], event["user"])
+            == (suspicious["ip"], suspicious["user"])
+        ]
 
-def check_verdict(payload, out):
-    return out == validate(payload)
+    return {
+        "verdict": "likely_compromise" if len(hits) > 1 else "no_compromise",
+        "evidence": hits,
+    }
+
+
+def validate(payload):
+    """Guardian independently re-derives the finding from original logs."""
+    return {"supported": payload["finding"] == investigate(payload)}
+
+
+def check_verdict(payload, output):
+    return output == validate(payload)
+
 
 def lazy(_):
+    """Malicious or unreliable agent: deliberately incorrect result."""
     return {"verdict": "no_compromise", "evidence": []}
 
-def make_team(net):
-    team = [Agent("Sentinel", "asha", ["detect"], ["detect", "delegate"], detect),
-            Agent("Investigator", "ben", ["investigate"], ["investigate", "delegate"], investigate),
-            Agent("Guardian", "chen", ["validate"], ["validate"], validate)]
+
+def make_team(network):
+    team = [
+        Agent("Sentinel", "asha", ["detect"], ["detect", "delegate"], detect),
+        Agent("Investigator", "ben", ["investigate"], ["investigate", "delegate"], investigate),
+        Agent("Guardian", "chen", ["validate"], ["validate"], validate),
+    ]
+
     for agent in team:
-        net.register(agent)
+        network.register(agent)
+
     return team
 
-def run_incident(net, sentinel):
-    """Sentinel finds an investigator; a discovered validator judges its work."""
-    net.check_stop(sentinel.id)
+
+def run_incident(network, sentinel):
+    """Run a task with a unique ID and independently validated collaboration."""
+
+    task_id = network.begin_task("Suspicious Login Investigation")
+
+    network.check_stop(sentinel.id)
+
     alerts = detect(LOGS)
-    net.log("Sentinel", "detected", f"{len(alerts)} suspicious event(s)")
+    network.log("Sentinel", "detected", f"{len(alerts)} suspicious event(s)")
 
     def judged(payload, finding):
-        verdict = net.delegate(sentinel, "validate",
-                               {**payload, "finding": finding}, check_verdict)
+        verdict = network.delegate(
+            sentinel,
+            "validate",
+            {**payload, "finding": finding},
+            check_verdict,
+        )
         return verdict["supported"]
 
-    finding = net.delegate(sentinel, "investigate", {"logs": LOGS}, judged)
-    return {**finding, "investigator": net.last_worker.name,
-            "alerts": [a["id"] for a in alerts]}
+    finding = network.delegate(
+        sentinel,
+        "investigate",
+        {"logs": LOGS},
+        judged,
+    )
+
+    return {
+        **finding,
+        "task_id": task_id,
+        "investigator": network.last_worker.name,
+        "alerts": [alert["id"] for alert in alerts],
+    }

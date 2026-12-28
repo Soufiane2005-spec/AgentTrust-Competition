@@ -9,6 +9,8 @@ import time
 import uuid
 from pathlib import Path
 
+from storage import Storage
+
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -113,14 +115,43 @@ class Network:
 
         self.delay = max(0.0, float(delay))
         self.last_worker = None
-        self.last_hash = "0" * 64
-
-        # Proof-of-Collaboration storage
-        self.proofs = []
         self.current_task_id = None
 
+        # Use the main database for the API.
+        # Use separate databases for tests with temporary log files.
+        is_default_log = self.log_path == Path("audit.log")
+
+        storage_path = (
+            "agenttrust.db"
+            if is_default_log
+            else self.log_path.with_suffix(".db")
+        )
+
+        self.storage = Storage(
+            db_path=storage_path,
+            import_legacy=is_default_log,
+        )
+
+        # Restore persisted collaboration proofs.
+        self.proofs = self.storage.load_proofs()
+
+        # Restore the audit chain.
+        entries = self.storage.load_audit()
+
+        self.last_hash = (
+            entries[-1]["hash"]
+            if entries
+            else "0" * 64
+        )
+
+        # Rebuild the JSONL audit file from SQLite.
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log_path.write_text("", encoding="utf-8")
+
+        with self.log_path.open("w", encoding="utf-8") as stream:
+            for entry in entries:
+                stream.write(
+                    json.dumps(entry, ensure_ascii=False) + "\n"
+                )
 
     # --------------------------------------------------
     # PROOF OF COLLABORATION
@@ -181,6 +212,10 @@ class Network:
 
         self.last_hash = entry["hash"]
 
+        # Persist the event in SQLite.
+        self.storage.append_audit(entry)
+
+        # Keep the compatible JSONL audit file.
         with self.log_path.open("a", encoding="utf-8") as stream:
             stream.write(
                 json.dumps(entry, ensure_ascii=False) + "\n"
@@ -225,7 +260,7 @@ class Network:
             "public": agent.public,
             "skills": agent.skills,
             "allowed": agent.allowed,
-            "score": START,
+            "score": self.storage.get_score(agent.name, START),
         }
 
         self.agents[agent.id] = agent
@@ -451,6 +486,7 @@ class Network:
                 }
 
                 self.proofs.append(proof)
+                self.storage.save_proof(proof)
 
                 self.log(
                     requester.name,
@@ -482,6 +518,7 @@ class Network:
             }
 
             self.proofs.append(proof)
+            self.storage.save_proof(proof)
 
         raise Rejected(
             f"no trusted agent could complete '{skill}'"
@@ -501,6 +538,12 @@ class Network:
         profile["score"] = max(
             0,
             min(100, profile["score"] + int(delta)),
+        )
+
+        # Persist the updated reputation.
+        self.storage.save_score(
+            profile["name"],
+            profile["score"],
         )
 
         self.log(

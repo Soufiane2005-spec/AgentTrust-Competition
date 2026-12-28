@@ -1,6 +1,8 @@
+
 import os
 import requests
 import streamlit as st
+import pandas as pd
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -114,7 +116,10 @@ with collaboration_tab:
             st.info("Agents are currently collaborating.")
 
         elif status == "awaiting_approval":
-            st.warning("The agents finished their work. Human approval is required.")
+            st.warning(
+                "The agents finished their work. "
+                "Human approval is required."
+            )
 
         elif status == "approved":
             st.success("The operator approved the result.")
@@ -138,30 +143,108 @@ with collaboration_tab:
                 st.markdown("### Evidence")
                 st.write(report["evidence"])
 
+    # --------------------------------------------------
+    # PROOF OF COLLABORATION
+    # --------------------------------------------------
+
+    st.divider()
+    st.subheader("🔐 Proof-of-Collaboration")
+
+    proof_data = api_get("/proof")
+
+    if proof_data is not None:
+        proofs = proof_data.get("proofs", [])
+
+        col1, col2 = st.columns(2)
+
+        col1.metric("Total proofs", proof_data.get("total", 0))
+
+        accepted = sum(
+            1 for proof in proofs
+            if proof.get("validation") == "accepted"
+        )
+
+        col2.metric("Accepted proofs", accepted)
+
+        if proofs:
+            st.markdown("### Collaboration evidence")
+
+            display_proofs = []
+
+            for proof in proofs:
+                display_proofs.append({
+                    "Task ID": proof.get("task_id"),
+                    "Requester": proof.get("requester"),
+                    "Worker": proof.get("worker"),
+                    "Skill": proof.get("skill"),
+                    "Validation": proof.get("validation"),
+                    "Score before": proof.get("score_before"),
+                    "Score after": proof.get("score_after"),
+                    "Proof ID": proof.get("proof_id"),
+                })
+
+            st.dataframe(
+                display_proofs,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            with st.expander("Inspect cryptographic result digests"):
+                for proof in proofs:
+                    st.markdown(
+                        f"**{proof.get('worker')} — "
+                        f"{proof.get('skill')}**"
+                    )
+                    st.code(
+                        proof.get("result_digest", "Unavailable"),
+                        language="text"
+                    )
+                    st.caption(
+                        f"Worker ID: {proof.get('worker_id')} | "
+                        f"Requester ID: {proof.get('requester_id')}"
+                    )
+                    st.caption(
+                        f"Proof ID: {proof.get('proof_id')}"
+                    )
+        else:
+            st.info(
+                "No collaboration proofs yet. "
+                "Run an incident response mission to generate proofs."
+            )
+
+    # --------------------------------------------------
+    # HUMAN CONTROLS
+    # --------------------------------------------------
+
     st.divider()
     st.markdown("### Human controls")
 
     col1, col2, col3, col4, col5 = st.columns(5)
 
     if col1.button("▶️ Run", use_container_width=True):
-        api_post("/task/run")
-        st.rerun()
+        result = api_post("/task/run")
+        if result is not None:
+            st.rerun()
 
     if col2.button("🛑 STOP", use_container_width=True):
-        api_post("/stop")
-        st.rerun()
+        result = api_post("/stop")
+        if result is not None:
+            st.rerun()
 
     if col3.button("▶️ Resume", use_container_width=True):
-        api_post("/resume")
-        st.rerun()
+        result = api_post("/resume")
+        if result is not None:
+            st.rerun()
 
     if col4.button("✅ Approve", use_container_width=True):
-        api_post("/task/approve")
-        st.rerun()
+        result = api_post("/task/approve")
+        if result is not None:
+            st.rerun()
 
     if col5.button("❌ Reject", use_container_width=True):
-        api_post("/task/reject")
-        st.rerun()
+        result = api_post("/task/reject")
+        if result is not None:
+            st.rerun()
 
     st.caption(
         "The operator remains in control: they can start, stop, "
